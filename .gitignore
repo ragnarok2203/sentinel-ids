@@ -1,0 +1,26 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Node / Vite
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# Runtime SQLite DB & Suricata EVE logs
+backend/data/*.db
+backend/data/*.db-journal
+backend/data/eve.json
+
+# Large serialized ML bundle (>100 MB GitHub limit; auto-trained on startup)
+backend/artifacts/sentinel_bundle.joblib
+
+# Environment & OS
+.env
+.env.*
+.DS_Store
+Thumbs.db
