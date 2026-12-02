@@ -2,20 +2,28 @@ import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   Award,
+  Check,
   KeyRound,
   LogOut,
   Microscope,
-  Moon,
+  Palette,
   Radio,
   Shield,
   ShieldCheck,
-  Sun,
   UserCheck,
   Workflow,
   X,
 } from 'lucide-react';
-import { api, setAuthRequiredHandler, setStoredToken } from './api';
-import type { AlertItem, AuthUser, BenchmarkReport, DashboardOverview, EveEvent } from './types';
+import { api, getApiBaseUrl, isCloudDemoHost, setAuthRequiredHandler, setStoredToken } from './api';
+import {
+  THEMES,
+  type AlertItem,
+  type AuthUser,
+  type BenchmarkReport,
+  type DashboardOverview,
+  type EveEvent,
+  type ThemeId,
+} from './types';
 
 const LiveMonitor = lazy(() => import('./components/LiveMonitor').then((m) => ({ default: m.LiveMonitor })));
 const ModelArena = lazy(() => import('./components/ModelArena').then((m) => ({ default: m.ModelArena })));
@@ -35,14 +43,17 @@ export default function App() {
   const [liveEveStream, setLiveEveStream] = useState<EveEvent[]>([]);
   const [wsConnected, setWsConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const cloudDemo = isCloudDemoHost();
 
-  const [theme, setTheme] = useState<'natural' | 'charcoal'>(() => {
+  const [themeId, setThemeId] = useState<ThemeId>(() => {
     try {
-      return localStorage.getItem('sentinel_theme') === 'charcoal' ? 'charcoal' : 'natural';
+      const saved = localStorage.getItem('sentinel_theme_id') as ThemeId | null;
+      return saved && THEMES.some((t) => t.id === saved) ? saved : 'sage';
     } catch {
-      return 'natural';
+      return 'sage';
     }
   });
+  const [showThemes, setShowThemes] = useState(false);
 
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [showLogin, setShowLogin] = useState(false);
@@ -51,16 +62,19 @@ export default function App() {
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
+  const activeTheme = THEMES.find((t) => t.id === themeId) ?? THEMES[0];
+
   useEffect(() => {
     const root = document.documentElement;
-    if (theme === 'charcoal') root.classList.add('theme-charcoal');
-    else root.classList.remove('theme-charcoal');
+    root.setAttribute('data-theme', activeTheme.id);
+    if (activeTheme.isDark) root.classList.add('theme-dark');
+    else root.classList.remove('theme-dark');
     try {
-      localStorage.setItem('sentinel_theme', theme);
+      localStorage.setItem('sentinel_theme_id', activeTheme.id);
     } catch {
       // ignore
     }
-  }, [theme]);
+  }, [activeTheme]);
 
   useEffect(() => {
     setAuthRequiredHandler(() => setShowLogin(true));
@@ -84,7 +98,6 @@ export default function App() {
     }
   }, []);
 
-  // Auto-retry initial load when FastAPI is still warming up ML bundles
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
@@ -104,14 +117,22 @@ export default function App() {
   }, [loadInitial]);
 
   useEffect(() => {
+    if (cloudDemo) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | undefined;
     let disposed = false;
 
     const connect = () => {
       if (disposed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${window.location.host}/ws/telemetry`);
+      const base = getApiBaseUrl();
+      let wsUrl: string;
+      if (base) {
+        wsUrl = `${base.replace(/^http/, 'ws')}/ws/telemetry`;
+      } else {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        wsUrl = `${proto}//${window.location.host}/ws/telemetry`;
+      }
+      ws = new WebSocket(wsUrl);
 
       ws.onopen = () => {
         if (!disposed) setWsConnected(true);
@@ -197,7 +218,7 @@ export default function App() {
       if (reconnectTimer !== undefined) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [loadInitial]);
+  }, [cloudDemo, loadInitial]);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -234,7 +255,7 @@ export default function App() {
       <header
         className="sticky top-0 z-30 border-b backdrop-blur-md"
         style={{
-          backgroundColor: theme === 'natural' ? 'rgba(255,255,255,0.92)' : 'rgba(27,33,31,0.92)',
+          backgroundColor: 'var(--header-bg)',
           borderColor: 'var(--border-soft)',
         }}
       >
@@ -295,23 +316,65 @@ export default function App() {
           <div className="flex items-center gap-2 text-xs">
             <span
               className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
-                wsConnected
+                cloudDemo
+                  ? 'border-teal-600/30 bg-teal-500/10 text-teal-800 dark:text-teal-300'
+                  : wsConnected
                   ? 'border-emerald-600/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                   : 'border-amber-600/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
               }`}
             >
               <Radio className="h-3 w-3" />
-              {wsConnected ? 'Live' : 'Syncing'}
+              {cloudDemo ? 'Cloud Demo' : wsConnected ? 'Live' : 'Syncing'}
             </span>
 
-            <button
-              onClick={() => setTheme((t) => (t === 'natural' ? 'charcoal' : 'natural'))}
-              title="Toggle Natural / Charcoal theme"
-              className="inline-flex items-center justify-center rounded-lg border px-2.5 py-1.5 nat-text-secondary hover:opacity-80 cursor-pointer"
-              style={{ borderColor: 'var(--border-soft)', backgroundColor: 'var(--bg-subtle)' }}
-            >
-              {theme === 'natural' ? <Moon className="h-3.5 w-3.5" /> : <Sun className="h-3.5 w-3.5" />}
-            </button>
+            {/* Multi-Theme Switcher */}
+            <div className="relative">
+              <button
+                onClick={() => setShowThemes((s) => !s)}
+                title="Switch interface theme"
+                className="inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-medium nat-text-secondary hover:opacity-85 cursor-pointer"
+                style={{ borderColor: 'var(--border-soft)', backgroundColor: 'var(--bg-subtle)' }}
+              >
+                <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: activeTheme.swatch }} />
+                <Palette className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">{activeTheme.label}</span>
+              </button>
+
+              {showThemes && (
+                <div
+                  className="nat-card absolute right-0 mt-2 w-48 rounded-xl p-1.5 shadow-lg z-50"
+                  onMouseLeave={() => setShowThemes(false)}
+                >
+                  <div className="px-2 py-1 text-[10px] font-semibold uppercase tracking-wider nat-text-muted">
+                    Select Theme
+                  </div>
+                  {THEMES.map((t) => {
+                    const selected = t.id === activeTheme.id;
+                    return (
+                      <button
+                        key={t.id}
+                        onClick={() => {
+                          setThemeId(t.id);
+                          setShowThemes(false);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition cursor-pointer hover:opacity-85"
+                        style={
+                          selected
+                            ? { backgroundColor: 'var(--accent-soft)', color: 'var(--accent-text)', fontWeight: 600 }
+                            : { color: 'var(--text-secondary)' }
+                        }
+                      >
+                        <span className="flex items-center gap-2">
+                          <span className="h-3 w-3 rounded-full border border-black/10" style={{ backgroundColor: t.swatch }} />
+                          {t.label}
+                        </span>
+                        {selected && <Check className="h-3.5 w-3.5" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
             {authUser ? (
               <div
@@ -377,11 +440,11 @@ export default function App() {
                 overview={overview}
                 liveEvents={liveEvents}
                 onRefresh={() => void loadInitial()}
-                theme={theme}
+                themeMeta={activeTheme}
               />
             )}
             {tab === 'models' && (
-              <ModelArena benchmark={benchmark} onUpdated={setBenchmark} theme={theme} />
+              <ModelArena benchmark={benchmark} onUpdated={setBenchmark} themeMeta={activeTheme} />
             )}
             {tab === 'analyzer' && <FlowAnalyzer />}
             {tab === 'suricata' && <SuricataConsole liveEveStream={liveEveStream} />}

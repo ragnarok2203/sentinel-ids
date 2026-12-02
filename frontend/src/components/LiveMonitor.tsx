@@ -32,13 +32,13 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api';
-import type { AlertItem, DashboardOverview } from '../types';
+import type { AlertItem, DashboardOverview, ThemeMeta } from '../types';
 
 interface Props {
   overview: DashboardOverview;
   liveEvents: AlertItem[];
   onRefresh: () => void;
-  theme: 'natural' | 'charcoal';
+  themeMeta: ThemeMeta;
 }
 
 const SEV_STYLE: Record<string, string> = {
@@ -50,7 +50,7 @@ const SEV_STYLE: Record<string, string> = {
 
 const BAR_COLORS = ['#1b6b56', '#c2410c', '#b45309', '#0f766e', '#4f46e5', '#65a30d'];
 
-export function LiveMonitor({ overview, liveEvents, onRefresh, theme }: Props) {
+export function LiveMonitor({ overview, liveEvents, onRefresh, themeMeta }: Props) {
   const [simulating, setSimulating] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [feedMode, setFeedMode] = useState<'stream' | 'grouped'>('stream');
@@ -139,13 +139,13 @@ export function LiveMonitor({ overview, liveEvents, onRefresh, theme }: Props) {
   };
 
   const { kpis } = overview;
-  const gridColor = theme === 'natural' ? '#e4e8e1' : '#29322f';
-  const axisColor = theme === 'natural' ? '#6b7671' : '#8d9a94';
+  const gridColor = 'var(--chart-grid)';
+  const axisColor = 'var(--chart-axis)';
   const tooltipStyle = {
-    backgroundColor: theme === 'natural' ? '#ffffff' : '#1b211f',
-    borderColor: theme === 'natural' ? '#d5dcd2' : '#36413d',
+    backgroundColor: 'var(--tooltip-bg)',
+    borderColor: 'var(--tooltip-border)',
     borderRadius: 10,
-    color: theme === 'natural' ? '#18211e' : '#edf1ef',
+    color: 'var(--text-primary)',
     fontSize: 12,
   };
 
@@ -250,8 +250,8 @@ export function LiveMonitor({ overview, liveEvents, onRefresh, theme }: Props) {
               <AreaChart data={overview.timeline}>
                 <defs>
                   <linearGradient id="gradBenign" x1="0" y1="0" x2="0" y2="1">
-                    <stop offset="5%" stopColor="#1b6b56" stopOpacity={0.28} />
-                    <stop offset="95%" stopColor="#1b6b56" stopOpacity={0} />
+                    <stop offset="5%" stopColor={themeMeta.accentHex} stopOpacity={0.28} />
+                    <stop offset="95%" stopColor={themeMeta.accentHex} stopOpacity={0} />
                   </linearGradient>
                   <linearGradient id="gradAttack" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="5%" stopColor="#c2410c" stopOpacity={0.32} />
@@ -262,7 +262,7 @@ export function LiveMonitor({ overview, liveEvents, onRefresh, theme }: Props) {
                 <XAxis dataKey="time" stroke={axisColor} fontSize={11} />
                 <YAxis stroke={axisColor} fontSize={11} />
                 <Tooltip contentStyle={tooltipStyle} />
-                <Area type="monotone" dataKey="benign_flows" name="Benign Flows" stroke="#1b6b56" strokeWidth={2} fill="url(#gradBenign)" />
+                <Area type="monotone" dataKey="benign_flows" name="Benign Flows" stroke={themeMeta.accentHex} strokeWidth={2} fill="url(#gradBenign)" />
                 <Area type="monotone" dataKey="attack_flows" name="Attack Flows" stroke="#c2410c" strokeWidth={2} fill="url(#gradAttack)" />
               </AreaChart>
             </ResponsiveContainer>

@@ -12,15 +12,15 @@ import {
   YAxis,
 } from 'recharts';
 import { api } from '../api';
-import type { BenchmarkReport, DriftReport, ModelMetric } from '../types';
+import type { BenchmarkReport, DriftReport, ModelMetric, ThemeMeta } from '../types';
 
 interface Props {
   benchmark: BenchmarkReport;
   onUpdated: (b: BenchmarkReport) => void;
-  theme: 'natural' | 'charcoal';
+  themeMeta: ThemeMeta;
 }
 
-export function ModelArena({ benchmark, onUpdated, theme }: Props) {
+export function ModelArena({ benchmark, onUpdated, themeMeta }: Props) {
   const [mode, setMode] = useState<'full' | 'selected'>('full');
   const [selectedModelIdx, setSelectedModelIdx] = useState(5);
   const [retraining, setRetraining] = useState(false);
@@ -81,13 +81,13 @@ export function ModelArena({ benchmark, onUpdated, theme }: Props) {
   }));
 
   const maxCell = Math.max(1, ...activeModel.confusion_matrix.flatMap((row) => row));
-  const gridColor = theme === 'natural' ? '#e4e8e1' : '#29322f';
-  const axisColor = theme === 'natural' ? '#6b7671' : '#8d9a94';
+  const gridColor = 'var(--chart-grid)';
+  const axisColor = 'var(--chart-axis)';
   const tooltipStyle = {
-    backgroundColor: theme === 'natural' ? '#ffffff' : '#1b211f',
-    borderColor: theme === 'natural' ? '#d5dcd2' : '#36413d',
+    backgroundColor: 'var(--tooltip-bg)',
+    borderColor: 'var(--tooltip-border)',
     borderRadius: 10,
-    color: theme === 'natural' ? '#18211e' : '#edf1ef',
+    color: 'var(--text-primary)',
     fontSize: 12,
   };
 
@@ -233,7 +233,7 @@ export function ModelArena({ benchmark, onUpdated, theme }: Props) {
                 <XAxis dataKey="name" stroke={axisColor} fontSize={11} />
                 <YAxis domain={[75, 100]} stroke={axisColor} fontSize={11} />
                 <Tooltip contentStyle={tooltipStyle} />
-                <Bar dataKey="Accuracy" fill="#1b6b56" radius={[4, 4, 0, 0]} />
+                <Bar dataKey="Accuracy" fill={themeMeta.accentHex} radius={[4, 4, 0, 0]} />
                 <Bar dataKey="F1_Macro" fill="#0f766e" radius={[4, 4, 0, 0]} />
                 <Bar dataKey="TPR" fill="#b45309" radius={[4, 4, 0, 0]} />
               </BarChart>
@@ -360,7 +360,7 @@ export function ModelArena({ benchmark, onUpdated, theme }: Props) {
                 <XAxis dataKey="fpr" stroke={axisColor} fontSize={11} label={{ value: 'False Positive Rate', position: 'insideBottom', offset: -2, fontSize: 10 }} />
                 <YAxis domain={[0, 1]} stroke={axisColor} fontSize={11} />
                 <Tooltip contentStyle={tooltipStyle} />
-                <Line type="monotone" dataKey="tpr" name="True Positive Rate" stroke="#1b6b56" strokeWidth={2.5} dot={false} />
+                <Line type="monotone" dataKey="tpr" name="True Positive Rate" stroke={themeMeta.accentHex} strokeWidth={2.5} dot={false} />
               </LineChart>
             </ResponsiveContainer>
           </div>

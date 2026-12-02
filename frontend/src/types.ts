@@ -1,3 +1,21 @@
+export type ThemeId = 'sage' | 'linen' | 'coastal' | 'charcoal' | 'obsidian';
+
+export interface ThemeMeta {
+  id: ThemeId;
+  label: string;
+  swatch: string;
+  isDark: boolean;
+  accentHex: string;
+}
+
+export const THEMES: ThemeMeta[] = [
+  { id: 'sage', label: 'Natural Sage', swatch: '#1b6b56', isDark: false, accentHex: '#1b6b56' },
+  { id: 'linen', label: 'Warm Linen', swatch: '#9a4e26', isDark: false, accentHex: '#9a4e26' },
+  { id: 'coastal', label: 'Coastal Slate', swatch: '#1d5b79', isDark: false, accentHex: '#1d5b79' },
+  { id: 'charcoal', label: 'Forest Charcoal', swatch: '#34a083', isDark: true, accentHex: '#34a083' },
+  { id: 'obsidian', label: 'Warm Obsidian', swatch: '#d97706', isDark: true, accentHex: '#d97706' },
+];
+
 export interface FeatureContribution {
   feature: string;
   value: number;

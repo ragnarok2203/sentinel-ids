@@ -1,12 +1,15 @@
 @import "tailwindcss";
-@custom-variant dark (&:where(.theme-charcoal, .theme-charcoal *));
+@custom-variant dark (&:where(.theme-dark, .theme-dark *));
 
 @layer base {
-  :root {
+  /* 1. Natural Sage (Default Daylight Theme) */
+  :root,
+  :root[data-theme="sage"] {
     --bg-canvas: #f5f6f3;
     --bg-surface: #ffffff;
-    --bg-subtle: #eff2ec;
+    --bg-subtle: #eef2ec;
     --bg-elevated: #fafbf9;
+    --header-bg: rgba(255, 255, 255, 0.92);
     --border-soft: #dfe4dc;
     --border-strong: #c8d0c4;
     --text-primary: #18211e;
@@ -22,11 +25,57 @@
     color-scheme: light;
   }
 
-  :root.theme-charcoal {
+  /* 2. Warm Linen (Sand & Cedar Daylight Theme) */
+  :root[data-theme="linen"] {
+    --bg-canvas: #f7f4ee;
+    --bg-surface: #fffdf9;
+    --bg-subtle: #f0ebe1;
+    --bg-elevated: #fbf8f3;
+    --header-bg: rgba(255, 253, 249, 0.92);
+    --border-soft: #e6dfd3;
+    --border-strong: #d2c7b7;
+    --text-primary: #26201a;
+    --text-secondary: #594e43;
+    --text-muted: #7c6f62;
+    --accent-primary: #9a4e26;
+    --accent-soft: #f7ebe3;
+    --accent-text: #7c3c1b;
+    --chart-grid: #ebe4d8;
+    --chart-axis: #7a6d60;
+    --tooltip-bg: #fffdf9;
+    --tooltip-border: #ddd3c5;
+    color-scheme: light;
+  }
+
+  /* 3. Coastal Slate (Mist & Deep Ocean Daylight Theme) */
+  :root[data-theme="coastal"] {
+    --bg-canvas: #f2f5f7;
+    --bg-surface: #ffffff;
+    --bg-subtle: #e7eef2;
+    --bg-elevated: #f8fbfc;
+    --header-bg: rgba(255, 255, 255, 0.92);
+    --border-soft: #d9e2e8;
+    --border-strong: #becbd4;
+    --text-primary: #152129;
+    --text-secondary: #425563;
+    --text-muted: #647887;
+    --accent-primary: #1d5b79;
+    --accent-soft: #e4eff5;
+    --accent-text: #14465e;
+    --chart-grid: #e1e8ed;
+    --chart-axis: #647887;
+    --tooltip-bg: #ffffff;
+    --tooltip-border: #cfdae2;
+    color-scheme: light;
+  }
+
+  /* 4. Forest Charcoal (Organic Dark Theme) */
+  :root[data-theme="charcoal"] {
     --bg-canvas: #131716;
     --bg-surface: #1b211f;
     --bg-subtle: #232b28;
     --bg-elevated: #171c1b;
+    --header-bg: rgba(27, 33, 31, 0.92);
     --border-soft: #2c3633;
     --border-strong: #3b4743;
     --text-primary: #edf1ef;
@@ -39,6 +88,28 @@
     --chart-axis: #8d9a94;
     --tooltip-bg: #1b211f;
     --tooltip-border: #36413d;
+    color-scheme: dark;
+  }
+
+  /* 5. Warm Obsidian (Espresso & Amber Night Theme) */
+  :root[data-theme="obsidian"] {
+    --bg-canvas: #161412;
+    --bg-surface: #1f1c19;
+    --bg-subtle: #292521;
+    --bg-elevated: #1a1715;
+    --header-bg: rgba(31, 28, 25, 0.92);
+    --border-soft: #352f29;
+    --border-strong: #473f37;
+    --text-primary: #f4efe9;
+    --text-secondary: #c7bdb1;
+    --text-muted: #968b7e;
+    --accent-primary: #d97706;
+    --accent-soft: rgba(217, 119, 6, 0.15);
+    --accent-text: #fbbf24;
+    --chart-grid: #2e2823;
+    --chart-axis: #968b7e;
+    --tooltip-bg: #1f1c19;
+    --tooltip-border: #423a32;
     color-scheme: dark;
   }
 
