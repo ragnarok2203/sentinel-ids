@@ -180,7 +180,32 @@ def parse_eve_json_lines(raw_text: str) -> list[dict[str, Any]]:
     return events
 
 
+def read_eve_tail(max_lines: int = 60, max_bytes: int = 131_072) -> str:
+    """Read only the trailing lines of eve.json in O(1) memory/time."""
+    path = settings.suricata_eve_path
+    if not path.exists():
+        return ""
+    size = path.stat().st_size
+    if size == 0:
+        return ""
+    with path.open("rb") as f:
+        if size > max_bytes:
+            f.seek(size - max_bytes)
+            # Discard partial first line after seeking mid-file
+            f.readline()
+        chunk = f.read().decode("utf-8", errors="replace")
+    lines = chunk.splitlines()
+    return "\n".join(lines[-max_lines:])
+
+
 def append_eve_record(record: dict[str, Any]) -> None:
-    """Persist simulated or live eve.json event so Suricata log inspector always has real NDJSON."""
-    with settings.suricata_eve_path.open("a", encoding="utf-8") as f:
+    """Persist simulated or live eve.json event and cap file growth for responsive tail reads."""
+    path = settings.suricata_eve_path
+    with path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
+
+    # Rotate in-place if eve.json grows beyond 1 MB so disk usage stays bounded
+    if path.exists() and path.stat().st_size > 1_048_576:
+        tail = read_eve_tail(max_lines=500, max_bytes=524_288)
+        if tail:
+            path.write_text(tail + "\n", encoding="utf-8")

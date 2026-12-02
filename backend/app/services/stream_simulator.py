@@ -5,15 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import threading
 from collections import deque
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import WebSocket
 
+from app.core.config import settings
 from app.core.database import AlertEvent, BlockedIP, SessionLocal, SuricataRuleRecord
 from app.ml.pipeline import inference_engine
-from app.suricata.engine import append_eve_record, evaluate_flow_against_rules
+from app.services.threat_intel import enrich_ip
+from app.services.webhooks import dispatch_soar_webhooks
+from app.suricata.engine import append_eve_record, evaluate_flow_against_rules, parse_eve_json_lines
 
 
 ATTACK_SCENARIOS: dict[str, dict[str, Any]] = {
@@ -141,7 +145,7 @@ def build_synthetic_flow(scenario: str) -> tuple[dict[str, float], str, str, int
         syn, fin, rst, psh, ack, urg = 1.0, 1.0, 0.0, 1.0, 1.0, 0.0
         win_f, win_b = 64240.0, 65535.0
     elif scenario == "BOTNET":
-        src_ip = rng.choice(benign_ips)
+        src_ip = rng.choice(["10.0.12.99", "172.16.24.77"])
         dst_ip = rng.choice(external_ips)
         dst_port = 8080
         fwd_pkts = rng.randint(6, 14)
@@ -154,7 +158,7 @@ def build_synthetic_flow(scenario: str) -> tuple[dict[str, float], str, str, int
         syn, fin, rst, psh, ack, urg = 1.0, 1.0, 0.0, 1.0, 1.0, 0.0
         win_f, win_b = 8192.0, 8192.0
     else:  # ZERO_DAY / Infiltration
-        src_ip = rng.choice(benign_ips)
+        src_ip = rng.choice(["192.168.1.211", "10.0.12.144"])
         dst_ip = rng.choice(external_ips)
         dst_port = 4444
         fwd_pkts = rng.randint(45, 130)
@@ -216,6 +220,10 @@ class LiveTelemetryManager:
         self.packets_inspected: int = 0
         self.packets_dropped: int = 0
         self._task: asyncio.Task | None = None
+        self._lock = threading.Lock()
+        self._eve_offset: int = (
+            settings.suricata_eve_path.stat().st_size if settings.suricata_eve_path.exists() else 0
+        )
 
     async def connect(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -238,127 +246,150 @@ class LiveTelemetryManager:
     def inspect_and_record(self, scenario: str, persist_benign: bool = False) -> dict[str, Any]:
         flow, src_ip, dst_ip, dst_port, protocol, src_port = build_synthetic_flow(scenario)
         ml_res = inference_engine.predict_flow(flow)
-        self.packets_inspected += int(flow["Total Fwd Packets"] + flow["Total Backward Packets"])
+        with self._lock:
+            self.packets_inspected += int(flow["Total Fwd Packets"] + flow["Total Backward Packets"])
 
-        db = SessionLocal()
-        try:
-            rules = db.query(SuricataRuleRecord).all()
-            s_match = evaluate_flow_against_rules(flow, protocol, rules)
+            db = SessionLocal()
+            try:
+                rules = db.query(SuricataRuleRecord).all()
+                s_match = evaluate_flow_against_rules(flow, protocol, rules)
 
-            is_blocked = db.query(BlockedIP).filter(BlockedIP.ip_address == src_ip).first() is not None
-            is_threat = ml_res.attack_class != "BENIGN" or ml_res.is_zero_day_anomaly or s_match is not None
+                is_blocked = db.query(BlockedIP).filter(BlockedIP.ip_address == src_ip).first() is not None
+                is_threat = ml_res.attack_class != "BENIGN" or ml_res.is_zero_day_anomaly or s_match is not None
 
-            severity = "LOW"
-            if ml_res.attack_class in ("DoS", "Infiltration") or (s_match and s_match.action == "drop"):
-                severity = "CRITICAL"
-            elif ml_res.attack_class in ("WebAttack", "BruteForce", "Bot") or ml_res.is_zero_day_anomaly:
-                severity = "HIGH"
-            elif ml_res.attack_class == "PortScan" or s_match is not None:
-                severity = "MEDIUM"
+                severity = "LOW"
+                if ml_res.attack_class in ("DoS", "Infiltration") or (s_match and s_match.action == "drop"):
+                    severity = "CRITICAL"
+                elif ml_res.attack_class in ("WebAttack", "BruteForce", "Bot") or ml_res.is_zero_day_anomaly:
+                    severity = "HIGH"
+                elif ml_res.attack_class == "PortScan" or s_match is not None:
+                    severity = "MEDIUM"
 
-            mitigation = "ALLOWED"
-            if is_blocked:
-                mitigation = "DROPPED (BLOCKLIST)"
-                self.packets_dropped += int(flow["Total Fwd Packets"])
-            elif is_threat and self.ips_auto_block and (
-                severity == "CRITICAL" or (s_match and s_match.action == "drop")
-            ):
-                mitigation = "DROPPED (IPS)"
-                self.packets_dropped += int(flow["Total Fwd Packets"])
-                if not is_blocked:
-                    db.add(
-                        BlockedIP(
-                            ip_address=src_ip,
-                            reason=s_match.msg if s_match else f"ML Stacking detected {ml_res.attack_class}",
-                            attack_class=ml_res.attack_class,
-                            auto_blocked=True,
+                mitigation = "ALLOWED"
+                if is_blocked:
+                    mitigation = "DROPPED (BLOCKLIST)"
+                    self.packets_dropped += int(flow["Total Fwd Packets"])
+                elif is_threat and self.ips_auto_block and (
+                    severity == "CRITICAL" or (s_match and s_match.action == "drop")
+                ):
+                    mitigation = "DROPPED (IPS)"
+                    self.packets_dropped += int(flow["Total Fwd Packets"])
+                    if not is_blocked:
+                        db.add(
+                            BlockedIP(
+                                ip_address=src_ip,
+                                reason=s_match.msg if s_match else f"ML Stacking detected {ml_res.attack_class}",
+                                attack_class=ml_res.attack_class,
+                                auto_blocked=True,
+                            )
                         )
-                    )
-            elif is_threat:
-                mitigation = "ALERTED"
-
-            if s_match:
-                rule_row = db.query(SuricataRuleRecord).filter(SuricataRuleRecord.sid == s_match.sid).first()
-                if rule_row:
-                    rule_row.hits += 1
-
-            now = datetime.now(timezone.utc)
-            event_payload = {
-                "timestamp": now.isoformat(),
-                "src_ip": src_ip,
-                "src_port": src_port,
-                "dst_ip": dst_ip,
-                "dst_port": dst_port,
-                "protocol": protocol,
-                "attack_class": "Zero-Day Anomaly" if ml_res.is_zero_day_anomaly else ml_res.attack_class,
-                "severity": severity,
-                "confidence": ml_res.confidence,
-                "anomaly_score": ml_res.anomaly_score,
-                "suricata_sid": s_match.sid if s_match else None,
-                "suricata_msg": s_match.msg if s_match else None,
-                "mitigation_action": mitigation,
-                "top_features": ml_res.top_contributing_features[:4],
-                "base_votes": ml_res.base_model_votes,
-                "scenario": scenario,
-            }
-
-            if is_threat or persist_benign:
-                alert_row = AlertEvent(
-                    timestamp=now,
-                    src_ip=src_ip,
-                    src_port=src_port,
-                    dst_ip=dst_ip,
-                    dst_port=dst_port,
-                    protocol=protocol,
-                    attack_class=event_payload["attack_class"],
-                    severity=severity,
-                    confidence=ml_res.confidence,
-                    anomaly_score=ml_res.anomaly_score,
-                    suricata_sid=s_match.sid if s_match else None,
-                    suricata_msg=s_match.msg if s_match else None,
-                    mitigation_action=mitigation,
-                    model_used="StackingEnsemble+IsolationForest",
-                    explanation_json=json.dumps(ml_res.top_contributing_features[:4]),
-                )
-                db.add(alert_row)
-                db.commit()
-                db.refresh(alert_row)
-                event_payload["id"] = alert_row.id
+                elif is_threat:
+                    mitigation = "ALERTED"
 
                 if s_match:
-                    append_eve_record(
-                        {
-                            "timestamp": now.isoformat(),
-                            "event_type": "alert",
-                            "src_ip": src_ip,
-                            "src_port": src_port,
-                            "dest_ip": dst_ip,
-                            "dest_port": dst_port,
-                            "proto": protocol,
-                            "alert": {
-                                "action": "blocked" if "DROPPED" in mitigation else "allowed",
-                                "gid": 1,
-                                "signature_id": s_match.sid,
-                                "rev": 1,
-                                "signature": s_match.msg,
-                                "category": s_match.classtype,
-                                "severity": 1 if severity == "CRITICAL" else 2,
-                            },
-                        }
-                    )
-            else:
-                db.commit()
+                    rule_row = db.query(SuricataRuleRecord).filter(SuricataRuleRecord.sid == s_match.sid).first()
+                    if rule_row:
+                        rule_row.hits += 1
 
-            return event_payload
-        finally:
-            db.close()
+                now = datetime.now(timezone.utc)
+                event_payload = {
+                    "timestamp": now.isoformat(),
+                    "src_ip": src_ip,
+                    "src_port": src_port,
+                    "dst_ip": dst_ip,
+                    "dst_port": dst_port,
+                    "protocol": protocol,
+                    "attack_class": "Zero-Day Anomaly" if ml_res.is_zero_day_anomaly else ml_res.attack_class,
+                    "severity": severity,
+                    "confidence": ml_res.confidence,
+                    "anomaly_score": ml_res.anomaly_score,
+                    "suricata_sid": s_match.sid if s_match else None,
+                    "suricata_msg": s_match.msg if s_match else None,
+                    "mitigation_action": mitigation,
+                    "top_features": ml_res.top_contributing_features[:4],
+                    "base_votes": ml_res.base_model_votes,
+                    "intel": enrich_ip(src_ip),
+                    "scenario": scenario,
+                }
+
+                if is_threat or persist_benign:
+                    alert_row = AlertEvent(
+                        timestamp=now,
+                        src_ip=src_ip,
+                        src_port=src_port,
+                        dst_ip=dst_ip,
+                        dst_port=dst_port,
+                        protocol=protocol,
+                        attack_class=event_payload["attack_class"],
+                        severity=severity,
+                        confidence=ml_res.confidence,
+                        anomaly_score=ml_res.anomaly_score,
+                        suricata_sid=s_match.sid if s_match else None,
+                        suricata_msg=s_match.msg if s_match else None,
+                        mitigation_action=mitigation,
+                        model_used="StackingEnsemble+IsolationForest",
+                        explanation_json=json.dumps(ml_res.top_contributing_features[:4]),
+                    )
+                    db.add(alert_row)
+                    db.commit()
+                    db.refresh(alert_row)
+                    event_payload["id"] = alert_row.id
+
+                    if s_match:
+                        append_eve_record(
+                            {
+                                "timestamp": now.isoformat(),
+                                "event_type": "alert",
+                                "src_ip": src_ip,
+                                "src_port": src_port,
+                                "dest_ip": dst_ip,
+                                "dest_port": dst_port,
+                                "proto": protocol,
+                                "alert": {
+                                    "action": "blocked" if "DROPPED" in mitigation else "allowed",
+                                    "gid": 1,
+                                    "signature_id": s_match.sid,
+                                    "rev": 1,
+                                    "signature": s_match.msg,
+                                    "category": s_match.classtype,
+                                    "severity": 1 if severity == "CRITICAL" else 2,
+                                },
+                            }
+                        )
+                        if settings.suricata_eve_path.exists():
+                            self._eve_offset = settings.suricata_eve_path.stat().st_size
+                else:
+                    db.commit()
+
+                return event_payload
+            finally:
+                db.close()
+
+    def _poll_external_eve_lines(self) -> list[dict[str, Any]]:
+        """Read externally appended Suricata eve.json lines (e.g., from Docker sensor)."""
+        path = settings.suricata_eve_path
+        if not path.exists():
+            return []
+        with self._lock:
+            size = path.stat().st_size
+            if size < self._eve_offset:
+                self._eve_offset = 0
+            if size == self._eve_offset:
+                return []
+            with path.open("rb") as f:
+                f.seek(self._eve_offset)
+                chunk = f.read().decode("utf-8", errors="replace")
+                self._eve_offset = f.tell()
+        return parse_eve_json_lines(chunk)
 
     async def trigger_attack_burst(self, scenario: str, count: int = 5) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         for _ in range(count):
-            ev = self.inspect_and_record(scenario, persist_benign=False)
+            ev = await asyncio.to_thread(self.inspect_and_record, scenario, False)
             events.append(ev)
             await self.broadcast({"type": "flow_event", "data": ev})
+            if ev.get("severity") == "CRITICAL" or "DROPPED" in str(ev.get("mitigation_action", "")):
+                asyncio.create_task(dispatch_soar_webhooks(ev))
             await asyncio.sleep(0.08)
         self._append_timeline_point(benign=0 if scenario != "BENIGN" else count, attacks=count if scenario != "BENIGN" else 0)
         await self.broadcast({"type": "timeline_tick", "data": self.timeline[-1]})
@@ -387,18 +418,29 @@ class LiveTelemetryManager:
             "WEB_ATTACK",
             "BOTNET",
         ]
+        if not self.timeline:
+            for _ in range(4):
+                await asyncio.to_thread(self.inspect_and_record, "BENIGN", False)
+            for s in ("SYN_FLOOD", "PORTSCAN", "BRUTEFORCE", "WEB_ATTACK"):
+                await asyncio.to_thread(self.inspect_and_record, s, False)
+                self._append_timeline_point(benign=random.randint(6, 14), attacks=random.randint(1, 4))
+
         while True:
             try:
                 benign_n = 0
                 attack_n = 0
                 for _ in range(3):
                     choice = random.choice(scenarios)
-                    ev = self.inspect_and_record(choice, persist_benign=False)
+                    ev = await asyncio.to_thread(self.inspect_and_record, choice, False)
                     if ev["attack_class"] == "BENIGN":
                         benign_n += 1
                     else:
                         attack_n += 1
                     await self.broadcast({"type": "flow_event", "data": ev})
+                    if ev.get("severity") == "CRITICAL":
+                        asyncio.create_task(dispatch_soar_webhooks(ev))
+                for ext_ev in await asyncio.to_thread(self._poll_external_eve_lines):
+                    await self.broadcast({"type": "eve_event", "data": ext_ev})
                 self._append_timeline_point(benign=benign_n, attacks=attack_n)
                 await self.broadcast({"type": "timeline_tick", "data": self.timeline[-1]})
             except Exception:
@@ -407,13 +449,6 @@ class LiveTelemetryManager:
 
     def start(self) -> None:
         if self._task is None or self._task.done():
-            # Seed a few initial points and alerts so dashboard is rich on first load
-            if not self.timeline:
-                for _ in range(8):
-                    self.inspect_and_record("BENIGN", persist_benign=False)
-                for s in ("SYN_FLOOD", "PORTSCAN", "BRUTEFORCE", "WEB_ATTACK"):
-                    self.inspect_and_record(s, persist_benign=False)
-                    self._append_timeline_point(benign=random.randint(6, 14), attacks=random.randint(1, 4))
             self._task = asyncio.create_task(self.run_background_loop())
 
     def stop(self) -> None:

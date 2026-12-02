@@ -1,15 +1,76 @@
-import type { BenchmarkReport, DashboardOverview, EveEvent, SuricataRule } from './types';
+import type {
+  AuditLogItem,
+  AuthUser,
+  BenchmarkReport,
+  CaptureStatusInfo,
+  DashboardOverview,
+  DriftReport,
+  EveEvent,
+  FeedbackItem,
+  SuricataRule,
+  ThreatIntel,
+  WebhookItem,
+} from './types';
+
+const TOKEN_STORAGE_KEY = 'sentinel_ids_token';
+
+let authRequiredHandler: (() => void) | null = null;
+
+export function setAuthRequiredHandler(fn: (() => void) | null) {
+  authRequiredHandler = fn;
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredToken(token: string | null) {
+  try {
+    if (token) localStorage.setItem(TOKEN_STORAGE_KEY, token);
+    else localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, options);
+  const token = getStoredToken();
+  const headers = new Headers(options?.headers);
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+
+  const res = await fetch(url, { ...options, headers });
+  if (res.status === 401 && authRequiredHandler && !url.includes('/api/auth/login')) {
+    authRequiredHandler();
+  }
   if (!res.ok) {
     const text = await res.text();
-    throw new Error(text || `Request failed: ${res.status}`);
+    let msg = text || `Request failed: ${res.status}`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.detail) msg = String(parsed.detail);
+    } catch {
+      // keep raw message
+    }
+    throw new Error(msg);
   }
   return res.json();
 }
 
 export const api = {
+  login: (username: string, password: string) =>
+    request<{ access_token: string; token_type: string; user: AuthUser }>('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password }),
+    }),
+  getMe: () => request<{ authenticated: boolean; user: AuthUser | null }>('/api/auth/me'),
+
   getOverview: () => request<DashboardOverview>('/api/dashboard/overview'),
   toggleIPS: (autoBlock: boolean) =>
     request<{ ips_auto_block: boolean }>('/api/ips/toggle', {
@@ -27,13 +88,28 @@ export const api = {
     request<{ id: number; acknowledged: boolean }>(`/api/alerts/${id}/acknowledge`, {
       method: 'POST',
     }),
+  submitFeedback: (id: number, verdict: 'CONFIRMED' | 'FALSE_POSITIVE', correctedClass: string, notes = '') =>
+    request<{ id: number; alert_id: number; verdict: string }>(`/api/alerts/${id}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict, corrected_class: correctedClass, notes }),
+    }),
+  listFeedback: () => request<{ items: FeedbackItem[] }>('/api/alerts/feedback'),
   unblockIP: (ip: string) =>
     request<{ status: string }>(`/api/blocklist/${encodeURIComponent(ip)}`, {
       method: 'DELETE',
     }),
+
   getBenchmarks: () => request<BenchmarkReport>('/api/models/benchmarks'),
+  getDrift: () => request<DriftReport>('/api/models/drift'),
   retrainModels: (scale = 1.0) =>
     request<BenchmarkReport>(`/api/models/train?scale=${scale}`, { method: 'POST' }),
+  trainFromCsv: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<BenchmarkReport>('/api/models/train-csv', { method: 'POST', body: fd });
+  },
+
   getSchema: () => request<{ features: string[] }>('/api/predict/schema'),
   predictFlow: (protocol: string, features: Record<string, number>) =>
     request<{
@@ -55,12 +131,10 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ protocol, features }),
     }),
-  analyzeCsv: async (file: File) => {
+  analyzeCsv: (file: File) => {
     const fd = new FormData();
     fd.append('file', file);
-    const res = await fetch('/api/predict/csv', { method: 'POST', body: fd });
-    if (!res.ok) throw new Error(await res.text());
-    return res.json() as Promise<{
+    return request<{
       filename: string;
       rows_analyzed: number;
       class_summary: Record<string, number>;
@@ -73,8 +147,37 @@ export const api = {
         anomaly_score: number;
         is_zero_day_anomaly: boolean;
       }[];
-    }>;
+    }>('/api/predict/csv', { method: 'POST', body: fd });
   },
+  analyzePcap: (file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return request<{
+      filename: string;
+      flows_analyzed: number;
+      class_summary: Record<string, number>;
+      zero_day_anomalies: number;
+      suricata_hits: number;
+      sample_predictions: {
+        row_index: number;
+        src_ip: string;
+        src_port: number;
+        dst_ip: string;
+        dst_port: number;
+        protocol: string;
+        packets: number;
+        bytes: number;
+        predicted_class: string;
+        confidence: number;
+        anomaly_score: number;
+        is_zero_day_anomaly: boolean;
+        suricata_sid: number | null;
+        suricata_msg: string | null;
+        intel: ThreatIntel;
+      }[];
+    }>('/api/predict/pcap', { method: 'POST', body: fd });
+  },
+
   getSuricataRules: () => request<{ rules: SuricataRule[] }>('/api/suricata/rules'),
   toggleSuricataRule: (sid: number) =>
     request<{ sid: number; enabled: boolean }>(`/api/suricata/rules/${sid}/toggle`, {
@@ -93,4 +196,18 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ndjson }),
     }),
+
+  getCaptureStatus: () => request<CaptureStatusInfo>('/api/capture/status'),
+  getAuditLogs: () => request<{ logs: AuditLogItem[] }>('/api/audit-logs'),
+  listWebhooks: () => request<{ webhooks: WebhookItem[] }>('/api/webhooks'),
+  createWebhook: (payload: { name: string; provider: string; url: string; min_severity: string }) =>
+    request<{ id: number; name: string }>('/api/webhooks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteWebhook: (id: number) =>
+    request<{ deleted: number }>(`/api/webhooks/${id}`, { method: 'DELETE' }),
+  testWebhook: (id: number) =>
+    request<{ status_code: number; ok: boolean }>(`/api/webhooks/${id}/test`, { method: 'POST' }),
 };

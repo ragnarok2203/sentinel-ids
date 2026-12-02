@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import json
 import time
 from dataclasses import dataclass
@@ -23,12 +24,15 @@ from sklearn.ensemble import (
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
+    average_precision_score,
     classification_report,
     confusion_matrix,
     precision_recall_fscore_support,
+    roc_auc_score,
+    roc_curve,
 )
 from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler
+from sklearn.preprocessing import LabelEncoder, MinMaxScaler, label_binarize
 from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier
 
@@ -135,6 +139,32 @@ def _evaluate_model(
         for cls in class_names
     ]
 
+    roc_auc_val = 0.0
+    pr_auc_val = 0.0
+    roc_points: list[dict[str, float]] = []
+    if hasattr(model, "predict_proba") and len(class_names) >= 2:
+        try:
+            probs = model.predict_proba(X_test)
+            y_bin = label_binarize(y_test, classes=list(range(len(class_names))))
+            if len(class_names) == 2:
+                roc_auc_val = float(roc_auc_score(y_test, probs[:, 1]))
+                pr_auc_val = float(average_precision_score(y_test, probs[:, 1]))
+                fpr_arr, tpr_arr, _ = roc_curve(y_test, probs[:, 1])
+            else:
+                roc_auc_val = float(roc_auc_score(y_bin, probs, multi_class="ovr", average="macro"))
+                pr_auc_val = float(average_precision_score(y_bin, probs, average="macro"))
+                fpr_arr, tpr_arr, _ = roc_curve(y_bin.ravel(), probs.ravel())
+
+            grid = np.linspace(0.0, 1.0, 21)
+            interp_tpr = np.interp(grid, fpr_arr, tpr_arr)
+            interp_tpr[0] = 0.0
+            roc_points = [
+                {"fpr": round(float(fx), 3), "tpr": round(float(tx), 4)}
+                for fx, tx in zip(grid, interp_tpr)
+            ]
+        except Exception:
+            pass
+
     return {
         "name": name,
         "accuracy": round(acc, 5),
@@ -144,6 +174,9 @@ def _evaluate_model(
         "f1_macro": round(float(macro_f1), 5),
         "tpr": round(tpr, 5),
         "fpr": round(fpr, 5),
+        "roc_auc": round(roc_auc_val, 5),
+        "pr_auc": round(pr_auc_val, 5),
+        "roc_curve": roc_points,
         "train_seconds": round(train_seconds, 3),
         "inference_ms_total": round(infer_ms, 2),
         "confusion_matrix": cm.tolist(),
@@ -250,11 +283,28 @@ def _train_suite(
     return trained_models, metrics_list, feature_ranking, scaler
 
 
-def train_and_persist_models(scale: float = 1.0, random_state: int = 42) -> dict[str, Any]:
+def train_and_persist_models(
+    scale: float = 1.0,
+    random_state: int = 42,
+    custom_df: pd.DataFrame | None = None,
+    dataset_name: str = "CICIDS2017 Hybrid Benchmark",
+) -> dict[str, Any]:
     """Train full-feature and top-90%-selected-feature suites + IsolationForest anomaly detector."""
-    df = generate_cicids2017_benchmark(seed=random_state, scale=scale)
+    if custom_df is not None:
+        df = custom_df.copy()
+        if "Label" not in df.columns:
+            raise ValueError("Custom training dataset must include a 'Label' column")
+        # Filter rare labels with < 6 rows so stratified split & 3-fold CV stay valid
+        counts = df["Label"].value_counts()
+        valid_labels = counts[counts >= 6].index
+        df = df[df["Label"].isin(valid_labels)].reset_index(drop=True)
+        if df["Label"].nunique() < 2 or len(df) < 30:
+            raise ValueError("Custom dataset requires at least 2 classes with >= 6 samples each")
+    else:
+        df = generate_cicids2017_benchmark(seed=random_state, scale=scale)
+
     X_df = df[FEATURE_COLUMNS].replace([np.inf, -np.inf], np.nan).fillna(0.0)
-    y_raw = df["Label"].values
+    y_raw = df["Label"].astype(str).values
 
     label_encoder = LabelEncoder()
     y = label_encoder.fit_transform(y_raw)
@@ -299,19 +349,26 @@ def train_and_persist_models(scale: float = 1.0, random_state: int = 42) -> dict
     )
 
     # 3. Unsupervised Zero-Day Anomaly Detector trained strictly on BENIGN traffic in train split
-    benign_idx = class_names.index("BENIGN") if "BENIGN" in class_names else 0
+    benign_idx = 0
+    for idx, cname in enumerate(class_names):
+        if cname.strip().upper() in ("BENIGN", "NORMAL"):
+            benign_idx = idx
+            break
     X_train_scaled = full_scaler.transform(X_train_df.values)
     X_benign = X_train_scaled[y_train == benign_idx]
+    if len(X_benign) < 5:
+        X_benign = X_train_scaled
     iso_forest = IsolationForest(n_estimators=150, contamination=0.03, random_state=random_state, n_jobs=-1)
     iso_forest.fit(X_benign)
 
     # Compute benign baseline stats for per-flow feature attribution
-    benign_means = X_train_df[y_train == benign_idx].mean().to_dict()
-    benign_stds = X_train_df[y_train == benign_idx].std().replace(0, 1.0).to_dict()
+    benign_rows = X_train_df[y_train == benign_idx] if (y_train == benign_idx).sum() >= 2 else X_train_df
+    benign_means = benign_rows.mean().to_dict()
+    benign_stds = benign_rows.std().replace(0, 1.0).fillna(1.0).to_dict()
 
     benchmark_report = {
         "dataset": {
-            "name": "CICIDS2017 Hybrid Benchmark",
+            "name": dataset_name,
             "total_samples": int(len(df)),
             "train_samples": int(len(X_train_df)),
             "test_samples": int(len(X_test_df)),
@@ -347,27 +404,105 @@ def train_and_persist_models(scale: float = 1.0, random_state: int = 42) -> dict
     return benchmark_report
 
 
+def _configure_single_row_inference(bundle: dict[str, Any]) -> None:
+    """Force n_jobs=1 on loaded tree ensembles to avoid per-flow joblib thread-pool overhead."""
+    models_to_tune: list[Any] = [
+        *bundle.get("full_models", {}).values(),
+        *bundle.get("fs_models", {}).values(),
+        bundle.get("iso_forest"),
+    ]
+    for model in models_to_tune:
+        if model is None:
+            continue
+        if hasattr(model, "n_jobs"):
+            model.n_jobs = 1
+        for nested_attr in ("estimators_", "named_estimators_"):
+            nested = getattr(model, nested_attr, None)
+            if isinstance(nested, dict):
+                iterable = nested.values()
+            elif isinstance(nested, list):
+                iterable = nested
+            else:
+                iterable = ()
+            for est in iterable:
+                if hasattr(est, "n_jobs"):
+                    est.n_jobs = 1
+
+
 class HybridInferenceEngine:
     """Thread-safe inference wrapper supporting Stacking Ensemble, base votes, and zero-day anomaly scoring."""
 
     def __init__(self) -> None:
         self.bundle: dict[str, Any] | None = None
         self.benchmark: dict[str, Any] | None = None
+        self.recent_flows: deque[np.ndarray] = deque(maxlen=400)
 
     def ensure_loaded(self) -> None:
         if self.bundle is not None and self.benchmark is not None:
             return
         if MODEL_BUNDLE_PATH.exists() and BENCHMARK_JSON_PATH.exists():
             self.bundle = joblib.load(MODEL_BUNDLE_PATH)
+            _configure_single_row_inference(self.bundle)
             self.benchmark = json.loads(BENCHMARK_JSON_PATH.read_text(encoding="utf-8"))
         else:
             self.benchmark = train_and_persist_models()
             self.bundle = joblib.load(MODEL_BUNDLE_PATH)
+            _configure_single_row_inference(self.bundle)
 
     def retrain(self, scale: float = 1.0) -> dict[str, Any]:
         self.benchmark = train_and_persist_models(scale=scale)
         self.bundle = joblib.load(MODEL_BUNDLE_PATH)
+        _configure_single_row_inference(self.bundle)
+        self.recent_flows.clear()
         return self.benchmark
+
+    def retrain_from_dataframe(self, df: pd.DataFrame, dataset_name: str) -> dict[str, Any]:
+        self.benchmark = train_and_persist_models(custom_df=df, dataset_name=dataset_name)
+        self.bundle = joblib.load(MODEL_BUNDLE_PATH)
+        _configure_single_row_inference(self.bundle)
+        self.recent_flows.clear()
+        return self.benchmark
+
+    def compute_drift_report(self) -> dict[str, Any]:
+        self.ensure_loaded()
+        assert self.bundle is not None
+        means = self.bundle["benign_means"]
+        stds = self.bundle["benign_stds"]
+        sample_count = len(self.recent_flows)
+        if sample_count == 0:
+            return {
+                "sample_count": 0,
+                "overall_drift_score": 0.0,
+                "status": "Awaiting Live Telemetry",
+                "features": [],
+            }
+
+        mat = np.vstack(list(self.recent_flows))
+        rows: list[dict[str, Any]] = []
+        for idx, col in enumerate(FEATURE_COLUMNS):
+            b_mean = float(means.get(col, 0.0))
+            b_std = max(float(stds.get(col, 1.0)), 1e-5)
+            live_mean = float(np.mean(mat[:, idx]))
+            z_shift = abs(live_mean - b_mean) / b_std
+            severity = "DRIFT" if z_shift >= 2.5 else "WATCH" if z_shift >= 1.2 else "STABLE"
+            rows.append(
+                {
+                    "feature": col,
+                    "baseline_mean": round(b_mean, 2),
+                    "live_mean": round(live_mean, 2),
+                    "z_shift": round(min(z_shift, 99.9), 2),
+                    "status": severity,
+                }
+            )
+        rows.sort(key=lambda x: x["z_shift"], reverse=True)
+        overall = float(np.mean([min(r["z_shift"], 10.0) for r in rows[:10]]))
+        status = "Elevated Drift" if overall >= 2.0 else "Moderate Shift" if overall >= 1.0 else "Nominal"
+        return {
+            "sample_count": sample_count,
+            "overall_drift_score": round(overall, 3),
+            "status": status,
+            "features": rows[:12],
+        }
 
     def predict_flow(self, flow: dict[str, float]) -> PredictionResult:
         self.ensure_loaded()
@@ -375,6 +510,7 @@ class HybridInferenceEngine:
 
         row = np.array([[float(flow.get(col, 0.0)) for col in FEATURE_COLUMNS]], dtype=float)
         row = np.nan_to_num(row, nan=0.0, posinf=0.0, neginf=0.0)
+        self.recent_flows.append(row[0])
         scaled = self.bundle["full_scaler"].transform(row)
 
         class_names: list[str] = self.bundle["class_names"]

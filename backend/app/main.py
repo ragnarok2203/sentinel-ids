@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes import router
 from app.core.config import settings
 from app.core.database import SessionLocal, init_db
+from app.core.security import seed_default_users
 from app.ml.pipeline import inference_engine
 from app.services.stream_simulator import telemetry_manager
 from app.suricata.engine import sync_rules_from_file
@@ -20,6 +21,7 @@ async def lifespan(_app: FastAPI):
     init_db()
     db = SessionLocal()
     try:
+        seed_default_users(db)
         sync_rules_from_file(db)
     finally:
         db.close()
